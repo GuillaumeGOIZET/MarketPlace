@@ -5,7 +5,8 @@
 #   1. compte les lignes de chaque table de la base de développement ;
 #   2. exporte ses données en INSERT INTO (pg_dump) dans
 #      exports/04_donnees_insert.sql, avec les comptages en en-tête ;
-#   3. rassemble les fichiers du rendu dans exports/rendu/ ;
+#   3. rassemble les fichiers du rendu dans exports/rendu/ (MCD, SQL,
+#      export, tests, README ; pas les scripts PowerShell) ;
 #   4. compresse ce dossier dans exports/<NomZip>.
 #
 # Prérequis : la base de développement tourne (docker compose up -d) et a été
@@ -146,9 +147,10 @@ $fichiers = @(
     'README.md', 'docker-compose.yml', '.env.example',
     'MCD_MarketPlace_v2.loo', 'docs/MCD_MarketPlace.png',
     'sql/01_create.sql', 'sql/02_data.sql', 'sql/03_requetes.sql',
-    'sql/definir_mot_de_passe_api.sh',
-    'scripts/preparer_rendu.ps1', 'scripts/verifier_base_vierge.ps1'
+    'sql/definir_mot_de_passe_api.sh'
 )
+# Les scripts PowerShell de scripts/ restent dans le dépôt Git : ce sont des
+# outils pour préparer et vérifier le rendu, pas des livrables du TP.
 $fichiers += Get-ChildItem (Join-Path $racine 'sql/tests') -Filter '*.sql' |
              ForEach-Object { 'sql/tests/' + $_.Name }
 
@@ -165,14 +167,22 @@ foreach ($f in $fichiers) {
 Copy-Item $final (Join-Path $rendu 'sql/04_donnees_insert.sql')
 
 # ---------------------------------------------------------------------------
-# 4. Zip (ZipFile plutôt que Compress-Archive : chemins avec « / », lisibles
-#    sous Linux et macOS)
+# 4. Zip. Chaque fichier y est ajouté un par un, avec un chemin écrit avec
+#    « / » : sous Windows PowerShell 5.1, Compress-Archive et
+#    ZipFile.CreateFromDirectory écrivent « \ », ce qui donne sous macOS et
+#    Linux des fichiers nommés « sql\01_create.sql » au lieu de dossiers.
 # ---------------------------------------------------------------------------
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $zip = Join-Path $exports $NomZip
 if (Test-Path $zip) { Remove-Item $zip }
-[System.IO.Compression.ZipFile]::CreateFromDirectory($rendu, $zip,
-    [System.IO.Compression.CompressionLevel]::Optimal, $false)
+$archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem $rendu -Recurse -File | ForEach-Object {
+        $nomEntree = $_.FullName.Substring($rendu.Length + 1).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $nomEntree,
+            [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+} finally { $archive.Dispose() }
 
 Write-Host ''
 Get-ChildItem $rendu -Recurse -File | ForEach-Object {

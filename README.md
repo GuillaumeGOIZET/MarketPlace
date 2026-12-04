@@ -11,9 +11,8 @@ Base de données d'une marketplace nationale (France) : produits physiques gér�
 | `sql/01_create.sql` | Création complète : schémas, tables, droits, triggers, procédures, index, vues |
 | `sql/02_data.sql` | Alimentation massive (`INSERT INTO ... SELECT`) |
 | `sql/03_requetes.sql` | Requêtes demandées par le sujet |
-| `sql/04_donnees_insert.sql` | Export des données en `INSERT INTO` (dans le zip de rendu seulement, ~140 Mo) |
+| `sql/04_donnees_insert.sql` | Export des données en `INSERT INTO` (~140 Mo, dans le zip de rendu seulement) |
 | `sql/tests/` | Tests des contraintes, droits, triggers, index et vues |
-| `scripts/` | Préparation du zip de rendu et rejeu complet sur un serveur neuf |
 | `docker-compose.yml` | Serveur PostgreSQL 16 de développement |
 
 ![MCD](docs/MCD_MarketPlace.png)
@@ -151,45 +150,28 @@ docker compose exec -T db sh -c "psql -U marketplace_admin -d marketplace -a -f 
 
 `-a` affiche chaque requête et ses commentaires avant son résultat. Le dossier `exports/` n'est pas versionné.
 
-## Rendu
+## Export des données (`04_donnees_insert.sql`)
 
-Deux scripts PowerShell, à lancer depuis le dossier du projet (Docker Desktop démarré).
+Les données de test sont exportées avec `pg_dump` en `INSERT INTO`, par paquets de 1 000 lignes, avec le nom des colonnes. Les triggers sont désactivés pendant l'import, car les données sont déjà cohérentes. Le nombre de lignes de chaque table est noté en tête du fichier.
 
-**1. Préparer le zip** : la base de développement doit être remplie (`01_create.sql` puis `02_data.sql`).
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/preparer_rendu.ps1
-```
-
-Le script fait trois choses, en une vingtaine de secondes :
-
-- il exporte les données avec `pg_dump` dans `exports/04_donnees_insert.sql` :
-  - en `INSERT INTO`, par paquets de 1 000 lignes, avec le nom des colonnes ;
-  - avec les triggers désactivés pendant l'import, puisque les données sont déjà cohérentes ;
-  - avec le nombre de lignes de chaque table noté en en-tête ;
-- il rassemble les fichiers du rendu dans `exports/rendu/` : MCD, image du MCD, scripts SQL, export, tests, README ;
-- il produit `exports/TP_BDD_Marketplace.zip`, d'environ 25 Mo.
-
-Le dossier `exports/` n'est pas versionné.
-
-**2. Vérifier sur un serveur neuf**, sans toucher à la base de développement :
+Pour charger l'export, à la place de `02_data.sql`, après `01_create.sql` :
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verifier_base_vierge.ps1
+docker compose exec db psql -U marketplace_admin -d marketplace -v ON_ERROR_STOP=1 -f /sql/04_donnees_insert.sql
 ```
-
-Le script démarre un conteneur PostgreSQL jetable. Il n'expose aucun port et ses mots de passe sont tirés au hasard. Il y rejoue tout dans l'ordre, en environ 2 minutes :
-
-1. `01_create.sql` ;
-2. le mot de passe de `api_gpa`, puis une connexion réseau avec ce rôle ;
-3. `02_data.sql`, avec ses 11 contrôles de cohérence et le volume de chaque table (entre 10 000 et 100 000 lignes) ;
-4. les 5 scripts de test ;
-5. `03_requetes.sql` ;
-6. dans une deuxième base neuve, l'import de l'export `INSERT INTO`, suivi de la comparaison du nombre de lignes de chaque table.
-
-Il affiche `OK` ou `KO` pour chaque point, puis supprime le conteneur.
 
 L'export fige les dates du jour où il a été fait. Rejoué plus tard, « la semaine prochaine » de la requête 2 peut être vide. Pour une démonstration à jour, recharger plutôt `02_data.sql`.
+
+L'ensemble a été rejoué sur un serveur PostgreSQL neuf, dans l'ordre :
+
+1. création de la base, puis connexion de `api_gpa` avec son mot de passe ;
+2. chargement des données : les 11 contrôles de cohérence ne trouvent aucune anomalie, et chaque table compte entre 10 000 et 100 000 lignes, hors tables de référence ;
+3. les 5 scripts de test, puis les requêtes du sujet ;
+4. dans une base neuve, import de l'export, avec le même nombre de lignes par table qu'à l'origine.
+
+Tout s'est exécuté sans erreur.
+
+(Les scripts PowerShell qui préparent le zip et font ce rejeu, `scripts/preparer_rendu.ps1` et `scripts/verifier_base_vierge.ps1`, sont dans le dépôt Git mais pas dans le rendu.)
 
 ## Tests
 
