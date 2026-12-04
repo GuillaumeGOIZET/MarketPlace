@@ -6,6 +6,9 @@
 -- Exécution (depuis le dossier du projet) :
 --   docker compose exec db psql -U marketplace_admin -d marketplace -v ON_ERROR_STOP=1 -f /sql/01_create.sql
 --
+-- Puis, une seule fois, définir le mot de passe de la connexion API (lu dans .env) :
+--   docker compose exec db sh /sql/definir_mot_de_passe_api.sh
+--
 -- Le script est rejouable : il supprime puis recrée tous les schémas du TP
 -- (les données existantes sont donc perdues).
 --
@@ -824,10 +827,174 @@ COMMENT ON COLUMN messagerie.message.date_lecture IS 'Date d''ouverture par le d
 
 
 -- ===========================================================================
--- 8. RÔLES ET DROITS                                    (à compléter, étape 4)
--- 9. FONCTIONS, TRIGGERS, PROCÉDURES, SOFT DELETE       (à compléter, étape 5)
--- 10. INDEX                                             (à compléter, étape 7)
--- 11. VUES                                              (à compléter, étape 8)
+-- 8. FONCTIONS, TRIGGERS, PROCÉDURES, SOFT DELETE       (à compléter, étape 5)
+-- 9. INDEX                                              (à compléter, étape 7)
+-- 10. VUES                                              (à compléter, étape 8)
 -- ===========================================================================
+
+
+-- ===========================================================================
+-- 11. RÔLES ET DROITS
+-- ===========================================================================
+-- Cette section est volontairement la DERNIÈRE du script : un GRANT ne
+-- s'applique qu'aux objets qui existent déjà au moment où il est exécuté.
+--
+-- Principe du « moindre privilège » : chaque rôle reçoit uniquement les
+-- droits nécessaires aux fonctionnalités de son application.
+--
+--   Rôles de GROUPE (NOLOGIN : on ne peut pas s'y connecter directement,
+--   ils servent de « paquets de droits ») :
+--     r_b2c        GPA B2C       : clients (compte, recherche, achat, avis)
+--     r_b2b        GPA B2B       : fournisseurs et commerciaux (produits,
+--                                  stocks, messagerie, demandes d'affectation)
+--     r_livraison  GPA livraison : livreurs et logistique (tournées, livraisons)
+--     r_admin      administration : lecture / écriture / suppression partout
+--
+--   Rôle de CONNEXION (LOGIN) :
+--     api_gpa      la GPA API, seule à se connecter à la base pour le compte
+--                  des 3 applications. Elle hérite des droits de r_b2c, r_b2b
+--                  et r_livraison, donc : SELECT / INSERT / UPDATE (et EXECUTE
+--                  sur les procédures, étape 5), mais JAMAIS DELETE, TRUNCATE,
+--                  ni création / suppression de tables.
+--                  Les suppressions passent par le soft delete (étape 5).
+--
+-- Les rôles PostgreSQL existent pour tout le serveur (pas dans un schéma) :
+-- ils ne sont pas supprimés par le DROP SCHEMA du début. On ne les crée donc
+-- que s'ils n'existent pas encore, pour que le script reste rejouable.
+--
+-- Le mot de passe de api_gpa n'est PAS écrit ici (le dépôt est public) :
+-- il est défini à part avec sql/definir_mot_de_passe_api.sh, qui le lit dans
+-- le fichier .env.
+-- ===========================================================================
+
+-- ---------------------------------------------------------------------------
+-- 11.1 Création des rôles (si absents)
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+    r text;
+BEGIN
+    FOREACH r IN ARRAY ARRAY['r_b2c', 'r_b2b', 'r_livraison', 'r_admin'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+            EXECUTE format('CREATE ROLE %I NOLOGIN', r);
+        END IF;
+    END LOOP;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'api_gpa') THEN
+        CREATE ROLE api_gpa LOGIN;
+    END IF;
+END $$;
+
+-- Attributs de la connexion API : aucun pouvoir d'administration du serveur,
+-- 50 connexions simultanées maximum, requêtes coupées au-delà de 30 secondes.
+ALTER ROLE api_gpa WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
+    INHERIT CONNECTION LIMIT 50;
+ALTER ROLE api_gpa SET statement_timeout = '30s';
+
+-- L'API hérite des droits des trois applications qu'elle dessert
+GRANT r_b2c, r_b2b, r_livraison TO api_gpa;
+
+COMMENT ON ROLE r_b2c       IS 'Groupe GPA B2C : droits des parcours clients';
+COMMENT ON ROLE r_b2b       IS 'Groupe GPA B2B : droits des fournisseurs et commerciaux';
+COMMENT ON ROLE r_livraison IS 'Groupe GPA livraison : droits des livreurs et de la logistique';
+COMMENT ON ROLE r_admin     IS 'Groupe administrateurs : lecture, écriture et suppression (logique) sur tous les schémas';
+COMMENT ON ROLE api_gpa     IS 'Connexion de la GPA API : hérite de r_b2c, r_b2b et r_livraison, sans DELETE';
+
+-- ---------------------------------------------------------------------------
+-- 11.2 Fermeture des droits par défaut (REVOKE ... FROM PUBLIC)
+-- PUBLIC = « tout le monde ». Par défaut, PostgreSQL autorise n'importe quel
+-- rôle à se connecter à la base, à utiliser le schéma public et à exécuter
+-- les fonctions. On ferme tout, puis on rouvre au cas par cas.
+-- ---------------------------------------------------------------------------
+DO $$
+BEGIN
+    -- Le nom de la base n'est pas écrit en dur : current_database()
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO r_b2c, r_b2b, r_livraison, r_admin',
+                   current_database());
+END $$;
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+
+-- Les fonctions et procédures créées plus tard par le propriétaire de la base
+-- ne seront plus exécutables par tout le monde (droits accordés à la main).
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+
+-- Les colonnes id sont alimentées par des séquences (IDENTITY) : un INSERT
+-- a besoin du droit USAGE sur la séquence. Ce droit seul ne donne accès à
+-- aucune donnée.
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA comptes, catalogue, stock, ventes, livraison, messagerie
+    TO r_b2c, r_b2b, r_livraison, r_admin;
+
+-- ---------------------------------------------------------------------------
+-- 11.3 r_b2c : GPA B2C (clients)
+--   gérer son compte et ses adresses, rechercher les produits, commander,
+--   payer, réserver un créneau, suivre ses livraisons, commenter.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA comptes, catalogue, stock, ventes, livraison TO r_b2c;
+
+GRANT SELECT                 ON comptes.role                       TO r_b2c;
+GRANT SELECT, INSERT, UPDATE ON comptes.utilisateur, comptes.adresse TO r_b2c;
+GRANT SELECT, INSERT         ON comptes.utilisateur_role           TO r_b2c;  -- rôle « client » à l'inscription
+GRANT SELECT                 ON comptes.vendeur                    TO r_b2c;  -- fiche boutique
+
+GRANT SELECT ON ALL TABLES IN SCHEMA catalogue TO r_b2c;                      -- recherche multicritère
+GRANT INSERT, UPDATE ON catalogue.commentaire  TO r_b2c;                      -- laisser / modifier un avis
+
+GRANT SELECT ON stock.stock, stock.creneau TO r_b2c;                          -- disponibilité, créneaux libres
+
+GRANT SELECT                 ON ventes.mode_paiement TO r_b2c;
+GRANT SELECT, INSERT, UPDATE ON ventes.commande, ventes.ligne_commande,
+                                ventes.paiement, ventes.reservation TO r_b2c;
+
+GRANT SELECT ON livraison.livraison, livraison.livraison_commande TO r_b2c;  -- infos de livraison
+
+-- ---------------------------------------------------------------------------
+-- 11.4 r_b2b : GPA B2B (fournisseurs et commerciaux)
+--   gérer son compte et sa boutique, ses produits, entrepôts, stocks et
+--   créneaux, la messagerie interne, les demandes d'affectation.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA comptes, catalogue, stock, ventes, messagerie TO r_b2b;
+
+GRANT SELECT                 ON comptes.role, comptes.utilisateur_role TO r_b2b;
+GRANT SELECT, UPDATE         ON comptes.utilisateur                  TO r_b2b;  -- son propre compte
+GRANT SELECT, INSERT, UPDATE ON comptes.vendeur,
+                                comptes.demande_affectation          TO r_b2b;
+
+GRANT SELECT ON ALL TABLES IN SCHEMA catalogue TO r_b2b;
+GRANT INSERT, UPDATE ON catalogue.produit, catalogue.produit_physique,
+                        catalogue.produit_immateriel, catalogue.produit_categorie TO r_b2b;
+
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA stock TO r_b2b;           -- entrepôts, stocks, créneaux
+
+GRANT SELECT ON ventes.commande, ventes.ligne_commande, ventes.reservation TO r_b2b;  -- suivi des ventes
+
+GRANT SELECT, INSERT, UPDATE ON messagerie.message TO r_b2b;                   -- envoyer, marquer comme lu
+
+-- ---------------------------------------------------------------------------
+-- 11.5 r_livraison : GPA livraison (livreurs, responsables logistique)
+--   gérer son compte, consulter les livraisons, planifier les tournées,
+--   affecter les livreurs.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA comptes, ventes, livraison TO r_livraison;
+
+GRANT SELECT         ON comptes.role, comptes.utilisateur_role, comptes.adresse TO r_livraison;
+GRANT SELECT, UPDATE ON comptes.utilisateur TO r_livraison;                    -- son propre compte
+
+GRANT SELECT ON ventes.commande, ventes.ligne_commande TO r_livraison;         -- contenu à livrer
+
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA livraison TO r_livraison;
+
+-- ---------------------------------------------------------------------------
+-- 11.6 r_admin : administration
+--   tous les comptes, produits, stocks, commentaires, messages, livraisons et
+--   demandes d'affectation. DELETE est autorisé : il sera transformé en
+--   suppression logique par trigger (étape 5). TRUNCATE n'est PAS donné, car
+--   il viderait une table sans passer par ces triggers.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA comptes, catalogue, stock, ventes, livraison, messagerie TO r_admin;
+GRANT SELECT, INSERT, UPDATE, DELETE
+    ON ALL TABLES IN SCHEMA comptes, catalogue, stock, ventes, livraison, messagerie
+    TO r_admin;
 
 COMMIT;

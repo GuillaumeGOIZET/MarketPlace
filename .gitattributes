@@ -1,0 +1,8 @@
+# Les scripts sont exécutés dans le conteneur Linux : fins de ligne LF
+# obligatoires (un fichier .sh en CRLF ne s'exécute pas).
+*.sh   text eol=lf
+*.sql  text eol=lf
+*.yml  text eol=lf
+
+# Fichiers Looping : binaires, ne jamais les modifier
+*.loo  binary
