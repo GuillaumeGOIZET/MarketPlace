@@ -1,0 +1,19 @@
+# Mots de passe locaux
+.env
+
+# Sauvegardes automatiques de Looping
+*.lo1
+MCD_MarketPlace - Copie.loo
+
+# Exports et zip de rendu (régénérables)
+exports/
+*.zip
+
+# Fichiers système / éditeurs
+Thumbs.db
+.DS_Store
+.vscode/
+.dbeaver/
+
+# Contexte local pour Claude (non publié)
+CLAUDE.md

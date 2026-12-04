@@ -1,0 +1,15 @@
+-- ===========================================================================
+-- TP Marketplace - 03_requetes.sql
+-- Requêtes demandées par le sujet :
+--   1. Fournisseurs d'un commercial donné
+--   2. Tournées de la semaine prochaine + nombre de commandes par livraison
+--   3. Rapport messagerie interne sur les 7 derniers jours
+--   4. Tous les produits avec toutes leurs caractéristiques
+--   5. Scénario de soft delete avec restauration
+--   Bonus : rapports d'agrégation / pivot
+--
+-- Exécution :
+--   docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/03_requetes.sql
+-- ===========================================================================
+
+-- À compléter à l'étape 9.

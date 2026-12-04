@@ -1,0 +1,36 @@
+# ---------------------------------------------------------------------------
+# TP Marketplace - Base PostgreSQL de développement
+#
+# Démarrer      : docker compose up -d
+# Arrêter       : docker compose down
+# Repartir à zéro (efface toutes les données) : docker compose down -v
+#
+# Les identifiants sont lus dans le fichier .env (copie de .env.example).
+# ---------------------------------------------------------------------------
+services:
+  db:
+    image: postgres:16.4
+    container_name: marketplace-db
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Fuseau horaire du serveur : les TIMESTAMPTZ s'affichent en heure française
+      TZ: Europe/Paris
+      PGTZ: Europe/Paris
+    ports:
+      # Port de l'hôte (modifiable dans .env) -> port 5432 du conteneur
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # Données persistantes : survivent à un "docker compose down"
+      - pgdata:/var/lib/postgresql/data
+      # Scripts SQL du TP, accessibles dans le conteneur sous /sql (lecture seule)
+      - ./sql:/sql:ro
+    healthcheck:
+      # Le conteneur est "healthy" quand PostgreSQL accepte les connexions
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
