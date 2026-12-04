@@ -8,6 +8,7 @@
 \set QUIET on
 \pset tuples_only on
 BEGIN;
+\ir vider_base.sql
 
 -- Outils de test (fonctions temporaires, disparaissent a la fin de la session)
 CREATE FUNCTION pg_temp.verifie(libelle text, condition boolean) RETURNS void LANGUAGE plpgsql AS $$

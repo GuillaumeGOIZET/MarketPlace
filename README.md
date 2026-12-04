@@ -27,6 +27,28 @@ docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/03_reque
 
 La deuxième commande donne au rôle `api_gpa` (connexion de la GPA API) le mot de passe `API_GPA_PASSWORD` du `.env`. Il n'est jamais écrit dans un script commité.
 
+## Données de test (`02_data.sql`)
+
+Environ 35 secondes de chargement. Le script est rejouable : il vide les tables avant de les remplir.
+
+| Domaine | Volumes |
+|---|---|
+| Comptes | 60 000 utilisateurs (admins, commerciaux, logisticiens, livreurs, fournisseurs, clients), 70 000 rôles, 10 000 vendeurs, ~78 000 adresses, 13 000 demandes d'affectation |
+| Catalogue | 50 000 produits (35 000 physiques, 15 000 prestations), ~66 000 liens produit–catégorie, ~30 000 avis |
+| Stock | ~10 500 entrepôts, ~43 000 lignes de stock, ~22 000 créneaux |
+| Ventes | ~59 000 commandes, ~85 000 lignes, ~61 000 paiements, ~19 000 réservations |
+| Livraison | 12 900 tournées, ~18 000 affectations de livreurs, ~33 000 livraisons, ~35 000 liens livraison–commande |
+| Messagerie | 80 000 messages |
+
+Seules trois tables de référence restent petites, et c'est voulu : `role` (6 lignes), `mode_paiement` (6) et `categorie` (51).
+
+Comment c'est fait :
+
+- `INSERT INTO ... SELECT ... FROM generate_series(...)` avec des tirages `random()` dans des listes réalistes : vraies villes et codes postaux, rayons, articles…
+- Les dates sont calculées à partir de `now()`. Il y a donc toujours des tournées la semaine prochaine et des messages des 7 derniers jours, quel que soit le jour du chargement.
+- Les triggers métier sont désactivés pendant le chargement (`DISABLE TRIGGER USER`). Les clés étrangères, `CHECK` et `UNIQUE` restent actifs. Ce que les triggers auraient fait ligne par ligne est calculé en une requête : montants, stock réservé, créneaux complets. Les triggers sont réactivés en fin de script.
+- En fin de script, des requêtes de contrôle affichent le nombre de lignes par table et vérifient les règles métier (stock réservé, capacité des créneaux, montants…). Elles doivent toutes renvoyer 0 anomalie.
+
 ## Rôles et droits
 
 | Rôle | Type | Droits |
@@ -60,7 +82,7 @@ Aucune ligne n'est jamais effacée physiquement :
 
 ## Tests
 
-Chaque script de `sql/tests/` s'exécute dans une transaction annulée à la fin (aucune donnée laissée) et affiche `OK` / `KO` pour chaque cas :
+Chaque script de `sql/tests/` s'exécute dans une transaction annulée à la fin et affiche `OK` / `KO` pour chaque cas. Il vide d'abord les tables (`vider_base.sql`) pour travailler avec ses propres données. Le `ROLLBACK` final remet les données chargées exactement en place. Pour les lancer :
 
 ```powershell
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_01_contraintes.sql

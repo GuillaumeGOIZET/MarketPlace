@@ -4,6 +4,7 @@
 --   docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_01_contraintes.sql
 -- ===========================================================================
 BEGIN;
+\ir vider_base.sql
 
 -- Donnees valides minimales
 INSERT INTO comptes.utilisateur (id_utilisateur, nom, prenom, email, mot_de_passe_hash, telephone)

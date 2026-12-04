@@ -4,6 +4,7 @@
 --   docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_02_droits.sql
 -- ===========================================================================
 BEGIN;
+\ir vider_base.sql
 
 -- Quelques lignes pour que les requetes aient une cible (inserees en admin)
 INSERT INTO comptes.utilisateur (id_utilisateur, nom, prenom, email, mot_de_passe_hash)
