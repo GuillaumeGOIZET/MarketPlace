@@ -17,6 +17,82 @@ Base de données d'une marketplace nationale (France) : produits physiques gér�
 
 ![MCD](docs/MCD_MarketPlace.png)
 
+## Choix de conception
+
+### Le modèle
+
+La boutique est une **marketplace** : des fournisseurs (entité `Vendeur`) y vendent deux familles de produits qui ne se gèrent pas de la même façon. Les produits physiques sont **en stock** dans des entrepôts. Les prestations (formations, cours, interventions…) se vendent par **réservation de créneau**.
+
+- **Héritage exclusif (XT) `Produit` → `Produit_Physique` / `Produit_Immateriel`.**
+  - Ce qui est commun (nom, prix, TVA, statut) est dans `produit`, et chaque sous-type garde ses caractéristiques propres. Une sous-table a pour clé l'`id_produit` lui-même (relation 1-1).
+  - L'exclusivité est garantie par la base : la colonne `type_produit` et une clé étrangère sur le couple `(id_produit, type_produit)` empêchent une prestation d'avoir une fiche « physique ».
+  - `stock` pointe vers `produit_physique` et `creneau` vers `produit_immateriel`. Il est donc impossible de mettre une prestation en stock ou de planifier un créneau pour un objet.
+- **Caractéristiques en colonnes simples** (couleur, taille, poids, durée d'intervention, nombre d'employés nécessaires…), plutôt qu'une table générique « clé / valeur ». Elles sont connues d'avance, typées, contrôlées par des `CHECK` et faciles à interroger.
+- **Rôles applicatifs** dans une table `role` liée aux utilisateurs en N:N : un même compte peut avoir plusieurs rôles (un fournisseur est aussi client).
+- **Entité `Adresse`** plutôt qu'un champ texte dans la commande. Un client a plusieurs adresses, et le département sert à découper les tournées.
+- **Livraison ↔ Commande en N:N** (`livraison_commande`). Une livraison, c'est-à-dire un arrêt de tournée ou un point relais, regroupe plusieurs commandes, et une commande peut partir en plusieurs colis. Sans cette table, « le nombre de commandes par livraison » (requête 2) vaudrait toujours 1.
+- **La ligne de commande copie le nom, le prix HT et la TVA** au moment de l'achat. Si le fournisseur change son prix plus tard, les commandes passées ne bougent pas.
+- **Commercial ↔ fournisseur.** Le commercial qui suit une boutique est dans `vendeur.id_commercial` (0 ou 1 commercial). Un commercial demande l'affectation (`demande_affectation`), un admin l'accepte, puis un trigger l'applique.
+- **Messagerie** : une simple entité `Message` entre deux utilisateurs, l'expéditeur et le destinataire, avec une date de lecture.
+
+### Types et règles
+
+- **Types** : `NUMERIC(10,2)` pour les montants, valeurs exactes et sans arrondi flottant ; `TIMESTAMPTZ` pour les dates, avec le fuseau horaire ; `INTEGER` pour les quantités et `BOOLEAN` pour les indicateurs.
+- **Les données calculables ne sont pas saisies** : `prix_ttc`, `montant_ttc` et `montant_ligne_ttc` sont des colonnes générées, calculées par PostgreSQL et donc jamais incohérentes avec le HT.
+- **Les règles métier sont dans la base, pas seulement dans les applications.** Les quatre applications passent par la même base : une règle écrite une fois s'applique à toutes.
+  - **`CHECK`** :
+    - stock réservé ≤ stock physique ;
+    - fin du créneau après son début ;
+    - taux de TVA français ;
+    - format de l'email, du téléphone et du code postal…
+  - **Contraintes d'unicité** :
+    - une seule ligne de stock par produit et par entrepôt ;
+    - un email unique parmi les comptes actifs ;
+    - une seule adresse par défaut par client.
+  - **Triggers**, pour les règles qui touchent plusieurs tables : capacité d'un créneau, réservation du stock à la commande, recalcul des montants.
+
+### Les schémas
+
+Les tables sont réparties par domaine métier. Les droits se donnent ensuite par domaine, et chaque application ne voit que ce dont elle a besoin.
+
+| Schéma | Contenu | Applications principales |
+|---|---|---|
+| `comptes` | Utilisateurs, rôles, adresses, boutiques, demandes d'affectation | Toutes |
+| `catalogue` | Produits et leurs sous-types, catégories, avis | B2C (lecture, avis), B2B (gestion) |
+| `stock` | Entrepôts, stocks, créneaux | B2B |
+| `ventes` | Commandes, lignes, paiements, réservations | B2C |
+| `livraison` | Tournées, livreurs affectés, livraisons | Livraison |
+| `messagerie` | Messages internes | B2B |
+| `outils` | Fonctions communes : soft delete, restauration, `updated_at` | — |
+
+### Les droits
+
+- **Moindre privilège** :
+  - un rôle de groupe par application (`r_b2c`, `r_b2b`, `r_livraison`), plus `r_admin` ;
+  - les droits par défaut de PostgreSQL sont d'abord retirés à tout le monde (`REVOKE ... FROM PUBLIC`), puis rouverts au cas par cas.
+- **La GPA API a sa propre connexion, `api_gpa`.**
+  - Elle hérite des droits des trois applications qu'elle relie, mais sans `DELETE`, sans `TRUNCATE` et sans droit de créer ou supprimer des tables.
+  - Elle supprime en passant par la procédure `outils.supprimer`, donc toujours en soft delete.
+  - Elle est limitée à 50 connexions simultanées et à 30 secondes par requête.
+  - Son mot de passe n'est écrit dans aucun fichier du dépôt.
+
+### Le soft delete
+
+- **Pourquoi une colonne plutôt qu'une base en doublon.** Le sujet laissait le choix ; j'ai retenu une colonne `deleted_at` dans chaque table, NULL tant que la ligne est active.
+  - Une seule structure à maintenir, au lieu de 25 tables en double et de triggers de copie.
+  - Une restauration se fait en un simple `UPDATE`.
+  - Les lignes supprimées restent jointes à leur historique : les commandes d'un client supprimé restent lisibles.
+- **Le `DELETE` reste utilisable.** Un trigger l'intercepte et le transforme en `deleted_at = now()`. Les applications n'ont rien de spécial à faire.
+- **La cascade ne suit que les liens de composition.** Supprimer un produit supprime ses détails et ses liens de catégorie. En revanche, supprimer un client ne supprime pas ses commandes, qui sont de l'historique.
+- **La restauration ne ramène que les lignes enfants supprimées en même temps que le parent.** Un enfant supprimé avant, pour une autre raison, reste supprimé.
+- **Contrepartie.** Chaque lecture doit filtrer `deleted_at IS NULL`. Les vues `v_<table>_actif` le font pour les applications.
+
+### Limites connues
+
+- **Contrôle par ligne.** La base contrôle les droits table par table, pas ligne par ligne. Qu'un fournisseur ne modifie que ses propres produits est donc vérifié par l'API. La sécurité au niveau des lignes de PostgreSQL (Row Level Security) permettrait de le faire dans la base ; elle n'est pas mise en place.
+- **Index volontairement absents.** Quatre clés étrangères ne sont pas indexées, parce que les tables visées sont minuscules ou que ces clés ne servent jamais de critère de recherche (voir la section [Index](#index)).
+- **Biais voulus dans les données de test.** Elles contiennent un pic de commandes sur les 8 derniers jours, et l'export fige les dates du jour où il a été fait (voir [Données de test](#données-de-test-02_datasql) et [Export des données](#export-des-données-04_donnees_insertsql)).
+
 ## Lancer la base
 
 1. Copier `.env.example` en `.env` et choisir les mots de passe.
