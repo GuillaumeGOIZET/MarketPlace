@@ -29,7 +29,7 @@ La deuxième commande donne au rôle `api_gpa` (connexion de la GPA API) le mot 
 
 ## Données de test (`02_data.sql`)
 
-Environ 35 secondes de chargement. Le script est rejouable : il vide les tables avant de les remplir.
+Environ 40 secondes de chargement. Le script est rejouable : il vide les tables avant de les remplir.
 
 | Domaine | Volumes |
 |---|---|
@@ -80,6 +80,29 @@ Aucune ligne n'est jamais effacée physiquement :
 | `trg_reservation_maj_statut_creneau` | Passe le créneau à « complet » / « ouvert » |
 | `trg_demande_affectation_controler` / `_appliquer` | Traitement unique d'une demande, affectation du commercial |
 
+## Index
+
+En plus des index créés automatiquement par les clés primaires et les contraintes `UNIQUE`, la section 9 de `01_create.sql` ajoute **34 index** :
+
+- **23 index sur des clés étrangères.** PostgreSQL ne les indexe pas tout seul. Ils servent aux jointures et aux triggers. Quatre clés étrangères ne sont volontairement pas indexées ; la raison est donnée en commentaire.
+- **Des index composites** pour les listes triées : historique de commandes d'un client, boîte de réception, prochains créneaux.
+- **5 index partiels**, qui ne contiennent qu'une partie des lignes : produits en vente, commandes à traiter, avis à modérer, stocks en alerte, messages non lus.
+- **1 index GIN trigramme** (extension `pg_trgm`, installée dans le schéma `outils`) pour la recherche `nom ILIKE '%mot%'`.
+
+`sql/tests/test_04_index.sql` mesure 13 requêtes avec `EXPLAIN ANALYZE`, avec puis sans ces index. Les index sont supprimés dans une transaction annulée à la fin, donc la base n'est pas modifiée. Résultats sur les données de test :
+
+| Requête | Sans index | Avec index | Gain |
+|---|---|---|---|
+| Requête 1 : fournisseurs d'un commercial | 1,4 ms | 0,03 ms | ×46 |
+| Requête 2 : tournées de la semaine prochaine | 18,6 ms | 6,2 ms | ×3 |
+| Requête 3 : messages des 7 derniers jours | 22,2 ms | 4,5 ms | ×5 |
+| Recherche « cocotte » entre 20 et 60 € | 49,8 ms | 2,8 ms | ×18 |
+| Lignes d'une commande | 6,9 ms | 0,01 ms | ×687 |
+| Boîte de réception (20 derniers messages) | 7,1 ms | 0,02 ms | ×353 |
+| Ajout d'une ligne de commande (triggers) | 13,3 ms | 1,0 ms | ×13 |
+
+Contrepartie : chaque écriture doit aussi mettre les index à jour. Le chargement de `02_data.sql` passe d'environ 34 s à 41 s.
+
 ## Tests
 
 Chaque script de `sql/tests/` s'exécute dans une transaction annulée à la fin et affiche `OK` / `KO` pour chaque cas. Il vide d'abord les tables (`vider_base.sql`) pour travailler avec ses propres données. Le `ROLLBACK` final remet les données chargées exactement en place. Pour les lancer :
@@ -88,6 +111,7 @@ Chaque script de `sql/tests/` s'exécute dans une transaction annulée à la fin
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_01_contraintes.sql
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_02_droits.sql
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_03_triggers_soft_delete.sql
+docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_04_index.sql
 ```
 
 Repartir d'une base vide : `docker compose down -v`, puis `docker compose up -d`.

@@ -1493,7 +1493,209 @@ COMMENT ON TRIGGER trg_demande_affectation_appliquer ON comptes.demande_affectat
     'Applique une demande acceptée : vendeur.id_commercial et refus des demandes concurrentes';
 
 -- ===========================================================================
--- 9. INDEX                                              (à compléter, étape 7)
+-- 9. INDEX
+-- ===========================================================================
+-- Un index est une structure triée (un « sommaire ») qui permet de trouver
+-- les lignes voulues sans lire toute la table (Seq Scan). Il accélère les
+-- lectures mais ralentit un peu chaque INSERT / UPDATE et prend de la place :
+-- on n'en crée que là où une requête réelle des applications en a besoin.
+--
+-- Déjà présents (créés automatiquement par les contraintes) :
+--   - un index par clé primaire (pk_...) et par contrainte UNIQUE (uq_...) ;
+--   - 3 index uniques partiels (e-mail actif, adresse par défaut, demande
+--     d'affectation en attente).
+--
+-- PostgreSQL n'indexe PAS automatiquement les clés étrangères. Sur les 27
+-- clés étrangères sans index, 23 sont indexées ci-dessous (jointures,
+-- « les lignes de telle commande », triggers). 4 ne le sont pas, exprès :
+--   - categorie.id_categorie_parent : 51 lignes, la table se lit d'un coup ;
+--   - paiement.id_mode_paiement : 6 valeurs, aucune recherche sur ce critère ;
+--   - commande.id_adresse, ligne_commande.id_stock : jamais utilisées comme
+--     critère de recherche. (Un index de clé étrangère sert aussi quand on
+--     supprime une ligne mère ; ici les suppressions sont logiques : un
+--     simple UPDATE de deleted_at, sans contrôle des tables filles.)
+--
+-- Types d'index utilisés :
+--   - B-tree (par défaut) : égalité, intervalles (BETWEEN, >=), tri (ORDER BY) ;
+--   - composite (a, b) : sert pour « a = ? » et pour « a = ? ORDER BY b » ;
+--   - partiel (WHERE ...) : n'indexe qu'une partie des lignes (produits en
+--     vente, messages non lus...) ; plus petit, donc plus rapide ;
+--   - GIN trigramme (extension pg_trgm) : recherche « contient » sur du texte
+--     (nom ILIKE '%yoga%'), impossible avec un B-tree.
+--
+-- Les index sont créés ici, avant le chargement de 02_data.sql, pour que ce
+-- script de création soit complet. Preuve de leur utilité : le script
+-- sql/tests/test_04_index.sql compare les temps d'exécution avec et sans.
+-- Nommage : ix_<table>_<colonnes>.
+-- ===========================================================================
+
+-- Extension pg_trgm (découpe un texte en groupes de 3 lettres pour la
+-- recherche « contient »), installée dans le schéma outils pour ne pas
+-- rouvrir le schéma public.
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA outils;
+COMMENT ON EXTENSION pg_trgm IS 'Recherche par trigrammes : index GIN pour les recherches ILIKE ''%...%'' sur les noms de produits';
+
+-- ---------------------------------------------------------------------------
+-- 9.1 comptes
+-- ---------------------------------------------------------------------------
+CREATE INDEX ix_utilisateur_role_role ON comptes.utilisateur_role (id_role);
+COMMENT ON INDEX comptes.ix_utilisateur_role_role IS
+    'Utilisateurs d''un rôle (admin : liste des livreurs, des commerciaux...)';
+
+CREATE INDEX ix_vendeur_utilisateur ON comptes.vendeur (id_utilisateur);
+COMMENT ON INDEX comptes.ix_vendeur_utilisateur IS
+    'Boutique de l''utilisateur connecté (GPA B2B)';
+
+CREATE INDEX ix_vendeur_commercial ON comptes.vendeur (id_commercial);
+COMMENT ON INDEX comptes.ix_vendeur_commercial IS
+    'Fournisseurs d''un commercial (requête 1 du TP, portefeuille du commercial)';
+
+CREATE INDEX ix_adresse_utilisateur ON comptes.adresse (id_utilisateur);
+COMMENT ON INDEX comptes.ix_adresse_utilisateur IS
+    'Carnet d''adresses d''un utilisateur (l''index unique partiel ne couvre que l''adresse par défaut)';
+
+CREATE INDEX ix_demande_affectation_vendeur ON comptes.demande_affectation (id_vendeur);
+COMMENT ON INDEX comptes.ix_demande_affectation_vendeur IS
+    'Demandes concernant un fournisseur (trigger trg_demande_affectation_appliquer)';
+
+CREATE INDEX ix_demande_affectation_commercial ON comptes.demande_affectation (id_commercial, date_demande);
+COMMENT ON INDEX comptes.ix_demande_affectation_commercial IS
+    'Demandes d''un commercial, de la plus ancienne à la plus récente';
+
+-- ---------------------------------------------------------------------------
+-- 9.2 catalogue
+-- ---------------------------------------------------------------------------
+CREATE INDEX ix_produit_vendeur ON catalogue.produit (id_vendeur);
+COMMENT ON INDEX catalogue.ix_produit_vendeur IS
+    'Produits d''un fournisseur (GPA B2B)';
+
+CREATE INDEX ix_produit_nom_trgm ON catalogue.produit USING gin (nom outils.gin_trgm_ops);
+COMMENT ON INDEX catalogue.ix_produit_nom_trgm IS
+    'Recherche d''un produit par mot du nom (ILIKE ''%mot%''), index GIN trigramme';
+
+CREATE INDEX ix_produit_prix_en_vente ON catalogue.produit (prix_ttc)
+    WHERE statut = 'actif' AND deleted_at IS NULL;
+COMMENT ON INDEX catalogue.ix_produit_prix_en_vente IS
+    'Recherche B2C par fourchette de prix, limitée aux produits en vente (index partiel)';
+
+CREATE INDEX ix_produit_categorie_categorie ON catalogue.produit_categorie (id_categorie, id_produit);
+COMMENT ON INDEX catalogue.ix_produit_categorie_categorie IS
+    'Produits d''une catégorie (la clé primaire commence par id_produit et ne sert pas dans ce sens)';
+
+CREATE INDEX ix_commentaire_produit ON catalogue.commentaire (id_produit, date_commentaire);
+COMMENT ON INDEX catalogue.ix_commentaire_produit IS
+    'Avis d''un produit, triés par date (fiche produit)';
+
+CREATE INDEX ix_commentaire_utilisateur ON catalogue.commentaire (id_utilisateur);
+COMMENT ON INDEX catalogue.ix_commentaire_utilisateur IS
+    'Avis laissés par un client';
+
+CREATE INDEX ix_commentaire_a_moderer ON catalogue.commentaire (date_commentaire)
+    WHERE statut_moderation = 'en_attente' AND deleted_at IS NULL;
+COMMENT ON INDEX catalogue.ix_commentaire_a_moderer IS
+    'File de modération de l''admin B2C : quelques centaines de lignes indexées sur 30 000 (index partiel)';
+
+-- ---------------------------------------------------------------------------
+-- 9.3 stock
+-- ---------------------------------------------------------------------------
+CREATE INDEX ix_entrepot_vendeur ON stock.entrepot (id_vendeur);
+COMMENT ON INDEX stock.ix_entrepot_vendeur IS
+    'Entrepôts d''un fournisseur';
+
+CREATE INDEX ix_stock_produit ON stock.stock (id_produit);
+COMMENT ON INDEX stock.ix_stock_produit IS
+    'Stocks d''un produit dans tous les entrepôts (trigger de réservation de stock à chaque ligne de commande)';
+
+CREATE INDEX ix_stock_alerte ON stock.stock (id_entrepot)
+    WHERE quantite_physique - quantite_reservee <= seuil_alerte AND deleted_at IS NULL;
+COMMENT ON INDEX stock.ix_stock_alerte IS
+    'Produits sous le seuil d''alerte par entrepôt (tableau de bord du fournisseur, index partiel)';
+
+CREATE INDEX ix_creneau_produit_date ON stock.creneau (id_produit, date_debut);
+COMMENT ON INDEX stock.ix_creneau_produit_date IS
+    'Prochains créneaux d''une prestation, dans l''ordre chronologique';
+
+-- ---------------------------------------------------------------------------
+-- 9.4 ventes
+-- ---------------------------------------------------------------------------
+CREATE INDEX ix_commande_utilisateur_date ON ventes.commande (id_utilisateur, date_commande);
+COMMENT ON INDEX ventes.ix_commande_utilisateur_date IS
+    'Historique des commandes d''un client, de la plus récente à la plus ancienne';
+
+CREATE INDEX ix_commande_date ON ventes.commande (date_commande);
+COMMENT ON INDEX ventes.ix_commande_date IS
+    'Commandes d''une période (rapports, chiffre d''affaires par mois)';
+
+CREATE INDEX ix_commande_a_traiter ON ventes.commande (date_commande)
+    WHERE statut IN ('payee', 'en_preparation') AND deleted_at IS NULL;
+COMMENT ON INDEX ventes.ix_commande_a_traiter IS
+    'Commandes à préparer et à planifier en tournée (GPA livraison, index partiel)';
+
+CREATE INDEX ix_ligne_commande_commande ON ventes.ligne_commande (id_commande);
+COMMENT ON INDEX ventes.ix_ligne_commande_commande IS
+    'Lignes d''une commande (affichage, triggers de recalcul des montants et de mouvement de stock)';
+
+CREATE INDEX ix_ligne_commande_produit ON ventes.ligne_commande (id_produit);
+COMMENT ON INDEX ventes.ix_ligne_commande_produit IS
+    'Ventes d''un produit (statistiques du fournisseur, vérification d''achat avant un avis)';
+
+CREATE INDEX ix_paiement_commande ON ventes.paiement (id_commande);
+COMMENT ON INDEX ventes.ix_paiement_commande IS
+    'Paiements d''une commande';
+
+CREATE INDEX ix_reservation_creneau ON ventes.reservation (id_creneau);
+COMMENT ON INDEX ventes.ix_reservation_creneau IS
+    'Réservations d''un créneau (triggers de capacité et de statut complet / ouvert)';
+
+CREATE INDEX ix_reservation_utilisateur ON ventes.reservation (id_utilisateur);
+COMMENT ON INDEX ventes.ix_reservation_utilisateur IS
+    'Réservations d''un client';
+
+CREATE INDEX ix_reservation_ligne ON ventes.reservation (id_ligne);
+COMMENT ON INDEX ventes.ix_reservation_ligne IS
+    'Réservation liée à une ligne de commande';
+
+-- ---------------------------------------------------------------------------
+-- 9.5 livraison
+-- ---------------------------------------------------------------------------
+CREATE INDEX ix_tournee_date_zone ON livraison.tournee (date_tournee, zone);
+COMMENT ON INDEX livraison.ix_tournee_date_zone IS
+    'Tournées d''une période, par zone (requête 2 du TP : tournées de la semaine prochaine)';
+
+CREATE INDEX ix_tournee_livreur_livreur ON livraison.tournee_livreur (id_livreur);
+COMMENT ON INDEX livraison.ix_tournee_livreur_livreur IS
+    'Tournées d''un livreur (la clé primaire commence par id_tournee)';
+
+CREATE INDEX ix_livraison_tournee ON livraison.livraison (id_tournee);
+COMMENT ON INDEX livraison.ix_livraison_tournee IS
+    'Livraisons d''une tournée (requête 2 du TP)';
+
+CREATE INDEX ix_livraison_commande_commande ON livraison.livraison_commande (id_commande);
+COMMENT ON INDEX livraison.ix_livraison_commande_commande IS
+    'Suivi de livraison d''une commande (GPA B2C ; la clé primaire commence par id_livraison)';
+
+-- ---------------------------------------------------------------------------
+-- 9.6 messagerie
+-- ---------------------------------------------------------------------------
+CREATE INDEX ix_message_destinataire_date ON messagerie.message (id_destinataire, date_envoi);
+COMMENT ON INDEX messagerie.ix_message_destinataire_date IS
+    'Boîte de réception, messages les plus récents d''abord';
+
+CREATE INDEX ix_message_expediteur_date ON messagerie.message (id_expediteur, date_envoi);
+COMMENT ON INDEX messagerie.ix_message_expediteur_date IS
+    'Messages envoyés, les plus récents d''abord';
+
+CREATE INDEX ix_message_date_envoi ON messagerie.message (date_envoi);
+COMMENT ON INDEX messagerie.ix_message_date_envoi IS
+    'Messages d''une période (requête 3 du TP : rapport sur les 7 derniers jours)';
+
+CREATE INDEX ix_message_non_lu ON messagerie.message (id_destinataire)
+    WHERE date_lecture IS NULL AND deleted_at IS NULL;
+COMMENT ON INDEX messagerie.ix_message_non_lu IS
+    'Compteur de messages non lus d''un utilisateur (index partiel : seuls les non lus sont indexés)';
+
+
+-- ===========================================================================
 -- 10. VUES                                              (à compléter, étape 8)
 -- ===========================================================================
 

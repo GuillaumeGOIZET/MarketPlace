@@ -5,7 +5,7 @@
 --
 -- Exécution (après 01_create.sql) :
 --   docker compose exec db psql -U marketplace_admin -d marketplace -v ON_ERROR_STOP=1 -f /sql/02_data.sql
--- Durée : de l'ordre de la minute. Le script est rejouable : il vide les
+-- Durée : environ 40 secondes. Le script est rejouable : il vide les
 -- tables avant de les remplir.
 --
 -- ---------------------------------------------------------------------------
@@ -22,9 +22,9 @@
 --    INSERT INTO réalisé à la fin du TP.
 -- 3. Les triggers « utilisateur » (ceux du fichier 01, pas les clés
 --    étrangères) sont désactivés pendant le chargement, puis réactivés.
---    Pourquoi : ce sont des triggers « ligne par ligne » ; sur 90 000 lignes
---    de commande, ils feraient 90 000 recalculs de commande et 90 000
---    recherches de stock (avant même que les index de l'étape 7 existent).
+--    Pourquoi : ce sont des triggers « ligne par ligne » ; sur 85 000 lignes
+--    de commande, ils feraient 85 000 recalculs de commande et 85 000
+--    recherches de stock, une par une.
 --    On calcule à la place, en une requête par table, exactement ce qu'ils
 --    auraient fait (montants, stock réservé, créneaux complets...). C'est la
 --    pratique habituelle d'un chargement en masse (pg_dump fait de même).
