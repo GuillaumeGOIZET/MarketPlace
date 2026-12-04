@@ -1696,8 +1696,245 @@ COMMENT ON INDEX messagerie.ix_message_non_lu IS
 
 
 -- ===========================================================================
--- 10. VUES                                              (à compléter, étape 8)
+-- 10. VUES
 -- ===========================================================================
+-- Une vue est une requête enregistrée sous un nom : on l'interroge comme une
+-- table (SELECT * FROM vue WHERE ...), mais elle ne stocke rien, elle relit
+-- les tables à chaque fois. Elle sert à :
+--   - cacher une requête compliquée (jointures, agrégats) derrière un nom ;
+--   - n'exposer qu'une partie des données (droits sur la vue, pas sur les
+--     tables) ;
+--   - fournir aux applications la « bonne » vision des données (ici : sans
+--     les lignes supprimées logiquement).
+--
+-- Deux familles :
+--   10.1 à 10.3 : vues métier, exécutées avec les droits de leur
+--        propriétaire. Un rôle qui a SELECT sur la vue voit son résultat
+--        même sans droit sur toutes les tables lues : la vue décide de ce
+--        qui est montré (ex. : le client voit le stock disponible total d'un
+--        produit, pas le détail des entrepôts).
+--   10.4 : une vue « lignes actives » par table (v_<table>_actif), exécutée
+--        avec les droits de l'appelant (security_invoker) : elle ne donne
+--        aucun droit de plus que la table elle-même (section 11.7).
+-- ===========================================================================
+
+-- ---------------------------------------------------------------------------
+-- 10.1 Catalogue complet : l'héritage physique / immatériel « aplati »
+-- Une ligne par produit non supprimé, avec toutes ses caractéristiques :
+--   - en colonnes (celles qui ne concernent pas le type du produit sont NULL) ;
+--   - et résumées dans une chaîne « caracteristiques » lisible.
+-- Ajouts utiles à la recherche B2C : catégories, stock disponible, prochain
+-- créneau libre, note moyenne. Sert à la requête 4 du TP.
+-- Les agrégats (catégories, stock, avis, créneaux) sont calculés dans des
+-- sous-requêtes groupées par produit, puis joints : un seul passage par
+-- table. Si on filtre la vue sur un produit (WHERE id_produit = 42), le
+-- filtre est propagé dans ces sous-requêtes et les index sont utilisés.
+-- ---------------------------------------------------------------------------
+CREATE VIEW catalogue.v_produit_complet AS
+SELECT p.id_produit,
+       p.type_produit,
+       p.nom,
+       p.description,
+       p.statut,
+       p.prix_ht,
+       p.taux_tva,
+       p.prix_ttc,
+       v.id_vendeur,
+       v.nom_boutique,
+       cat.categories,
+       -- Caractéristiques des produits physiques
+       pp.reference_sku,
+       pp.poids              AS poids_kg,
+       pp.longueur           AS longueur_cm,
+       pp.largeur            AS largeur_cm,
+       pp.hauteur            AS hauteur_cm,
+       pp.couleur,
+       pp.taille,
+       pp.frais_livraison,
+       st.quantite_disponible,
+       -- Caractéristiques des prestations
+       pi.type_ressource,
+       pi.duree_intervention_minutes,
+       pi.mode_prestation,
+       pi.nb_employes_necessaires,
+       pi.necessite_reservation,
+       pi.url_ressource,
+       cr.prochain_creneau,
+       -- Avis publiés
+       av.note_moyenne,
+       coalesce(av.nb_avis, 0) AS nb_avis,
+       -- Toutes les caractéristiques en une chaîne (concat_ws ignore les NULL)
+       CASE p.type_produit
+            WHEN 'physique' THEN concat_ws(' | ',
+                'Poids : ' || replace(trim_scale(pp.poids)::text, '.', ',') || ' kg',
+                'Dimensions : ' || replace(trim_scale(pp.longueur)::text, '.', ',') || ' x '
+                                || replace(trim_scale(pp.largeur)::text, '.', ',') || ' x '
+                                || replace(trim_scale(pp.hauteur)::text, '.', ',') || ' cm',
+                'Couleur : ' || pp.couleur,
+                'Taille : ' || pp.taille,
+                'Frais de livraison : ' || replace(pp.frais_livraison::text, '.', ',') || ' €')
+            ELSE concat_ws(' | ',
+                'Type : ' || pi.type_ressource,
+                'Durée : ' || CASE WHEN pi.duree_intervention_minutes >= 60
+                                   THEN pi.duree_intervention_minutes / 60 || ' h'
+                                        || CASE WHEN pi.duree_intervention_minutes % 60 > 0
+                                                THEN ' ' || lpad((pi.duree_intervention_minutes % 60)::text, 2, '0')
+                                                ELSE '' END
+                                   ELSE pi.duree_intervention_minutes || ' min' END,
+                'Mode : ' || pi.mode_prestation,
+                'Personnel : ' || pi.nb_employes_necessaires || ' employé(s)',
+                CASE WHEN pi.necessite_reservation THEN 'Sur réservation de créneau' END)
+       END AS caracteristiques,
+       p.created_at,
+       p.updated_at
+FROM catalogue.produit p
+JOIN comptes.vendeur v ON v.id_vendeur = p.id_vendeur
+LEFT JOIN catalogue.produit_physique   pp ON pp.id_produit = p.id_produit
+LEFT JOIN catalogue.produit_immateriel pi ON pi.id_produit = p.id_produit
+LEFT JOIN (SELECT pc.id_produit, string_agg(c.nom, ', ' ORDER BY c.nom) AS categories
+             FROM catalogue.produit_categorie pc
+             JOIN catalogue.categorie c ON c.id_categorie = pc.id_categorie
+            WHERE pc.deleted_at IS NULL AND c.deleted_at IS NULL
+            GROUP BY pc.id_produit) cat ON cat.id_produit = p.id_produit
+LEFT JOIN (SELECT s.id_produit, sum(s.quantite_physique - s.quantite_reservee) AS quantite_disponible
+             FROM stock.stock s
+             JOIN stock.entrepot e ON e.id_entrepot = s.id_entrepot
+            WHERE s.deleted_at IS NULL AND e.deleted_at IS NULL AND e.statut = 'actif'
+            GROUP BY s.id_produit) st ON st.id_produit = p.id_produit
+LEFT JOIN (SELECT id_produit, min(date_debut) AS prochain_creneau
+             FROM stock.creneau
+            WHERE statut = 'ouvert' AND deleted_at IS NULL AND date_debut > now()
+            GROUP BY id_produit) cr ON cr.id_produit = p.id_produit
+LEFT JOIN (SELECT id_produit, round(avg(note), 1) AS note_moyenne, count(*) AS nb_avis
+             FROM catalogue.commentaire
+            WHERE statut_moderation = 'publie' AND deleted_at IS NULL
+            GROUP BY id_produit) av ON av.id_produit = p.id_produit
+WHERE p.deleted_at IS NULL;
+
+COMMENT ON VIEW catalogue.v_produit_complet IS
+    'Catalogue aplati : un produit par ligne avec toutes ses caractéristiques (physiques ou prestation) en colonnes et en chaîne, catégories, stock disponible, prochain créneau, note moyenne (requête 4)';
+COMMENT ON COLUMN catalogue.v_produit_complet.caracteristiques IS 'Résumé lisible des caractéristiques du produit, selon son type';
+COMMENT ON COLUMN catalogue.v_produit_complet.quantite_disponible IS 'Physique - réservé, cumulé sur les entrepôts actifs (NULL pour une prestation)';
+COMMENT ON COLUMN catalogue.v_produit_complet.prochain_creneau IS 'Début du prochain créneau ouvert (NULL pour un produit physique)';
+COMMENT ON COLUMN catalogue.v_produit_complet.note_moyenne IS 'Moyenne des avis publiés, sur 5';
+
+-- ---------------------------------------------------------------------------
+-- 10.2 Tournées de la semaine prochaine (GPA livraison, requête 2 du TP)
+-- Une ligne par livraison de chaque tournée prévue du lundi au dimanche de
+-- la semaine prochaine, avec le nombre de commandes de la livraison (et le
+-- total de la tournée). Une tournée sans livraison apparaît une fois, avec
+-- 0 commande. « La semaine prochaine » est recalculée à chaque lecture
+-- (current_date) : la vue est toujours à jour.
+-- Le nom des livreurs est obtenu par une sous-requête LATERAL : elle est
+-- exécutée pour chaque tournée de la semaine seulement (≈ 120), via l'index
+-- de clé primaire de tournee_livreur.
+-- ---------------------------------------------------------------------------
+CREATE VIEW livraison.v_tournee_semaine_prochaine AS
+SELECT t.id_tournee,
+       t.date_tournee,
+       (ARRAY['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'])
+           [extract(isodow FROM t.date_tournee)::int] AS jour,
+       t.zone,
+       t.statut AS statut_tournee,
+       lv.livreurs,
+       l.id_livraison,
+       l.numero_suivi,
+       l.statut AS statut_livraison,
+       count(lc.id_commande) AS nb_commandes,
+       sum(count(lc.id_commande)) OVER (PARTITION BY t.id_tournee) AS nb_commandes_tournee
+FROM livraison.tournee t
+LEFT JOIN LATERAL (SELECT string_agg(u.prenom || ' ' || u.nom, ', ' ORDER BY u.nom, u.prenom) AS livreurs
+                     FROM livraison.tournee_livreur tl
+                     JOIN comptes.utilisateur u ON u.id_utilisateur = tl.id_livreur
+                    WHERE tl.id_tournee = t.id_tournee
+                      AND tl.deleted_at IS NULL) lv ON true
+LEFT JOIN livraison.livraison l
+       ON l.id_tournee = t.id_tournee AND l.deleted_at IS NULL
+LEFT JOIN livraison.livraison_commande lc
+       ON lc.id_livraison = l.id_livraison AND lc.deleted_at IS NULL
+WHERE t.deleted_at IS NULL
+  AND t.date_tournee >= date_trunc('week', current_date)::date + 7    -- lundi prochain
+  AND t.date_tournee <  date_trunc('week', current_date)::date + 14   -- lundi suivant (exclu)
+GROUP BY t.id_tournee, lv.livreurs, l.id_livraison;
+
+COMMENT ON VIEW livraison.v_tournee_semaine_prochaine IS
+    'Tournées de la semaine prochaine, une ligne par livraison avec son nombre de commandes et le total de la tournée (requête 2)';
+COMMENT ON COLUMN livraison.v_tournee_semaine_prochaine.nb_commandes IS 'Nombre de commandes regroupées dans cette livraison (0 pour une tournée sans livraison)';
+COMMENT ON COLUMN livraison.v_tournee_semaine_prochaine.nb_commandes_tournee IS 'Nombre total de commandes de la tournée';
+
+-- ---------------------------------------------------------------------------
+-- 10.3 Portefeuille des commerciaux (GPA B2B, requête 1 du TP)
+-- Une ligne par fournisseur suivi par un commercial : contact, responsable
+-- de la boutique, date d'affectation (demande acceptée la plus récente) et
+-- nombre de produits en vente.
+-- ---------------------------------------------------------------------------
+CREATE VIEW comptes.v_portefeuille_commercial AS
+SELECT c.id_utilisateur                AS id_commercial,
+       c.prenom || ' ' || c.nom        AS commercial,
+       v.id_vendeur,
+       v.nom_boutique,
+       v.statut                        AS statut_boutique,
+       f.prenom || ' ' || f.nom        AS responsable_boutique,
+       v.email_contact,
+       v.telephone_contact,
+       da.date_affectation,
+       np.nb_produits_en_vente
+FROM comptes.vendeur v
+JOIN comptes.utilisateur c ON c.id_utilisateur = v.id_commercial
+JOIN comptes.utilisateur f ON f.id_utilisateur = v.id_utilisateur
+LEFT JOIN LATERAL (SELECT max(d.date_traitement) AS date_affectation
+                     FROM comptes.demande_affectation d
+                    WHERE d.id_vendeur = v.id_vendeur
+                      AND d.id_commercial = v.id_commercial
+                      AND d.statut = 'acceptee'
+                      AND d.deleted_at IS NULL) da ON true
+LEFT JOIN LATERAL (SELECT count(*) AS nb_produits_en_vente
+                     FROM catalogue.produit p
+                    WHERE p.id_vendeur = v.id_vendeur
+                      AND p.statut = 'actif'
+                      AND p.deleted_at IS NULL) np ON true
+WHERE v.deleted_at IS NULL;
+
+COMMENT ON VIEW comptes.v_portefeuille_commercial IS
+    'Fournisseurs suivis par chaque commercial, avec contact, date d''affectation et nombre de produits en vente (requête 1)';
+
+-- ---------------------------------------------------------------------------
+-- 10.4 Vues « lignes actives » (soft delete) : une par table
+-- comptes.v_utilisateur_actif, catalogue.v_produit_actif, ...
+--   SELECT * FROM <table> WHERE deleted_at IS NULL
+-- Les applications lisent ces vues au lieu des tables : elles ne voient
+-- jamais les lignes supprimées logiquement, sans avoir à penser au filtre.
+-- Ces vues sont « modifiables automatiquement » (une seule table, sans
+-- agrégat) : INSERT / UPDATE / DELETE sur la vue sont reportés sur la table,
+-- triggers compris. Un DELETE sur la vue devient donc un soft delete.
+-- Options :
+--   - security_invoker = true : les droits vérifiés sont ceux de
+--     l'utilisateur, sur la vue ET sur la table (la vue n'ouvre rien de plus) ;
+--   - WITH CHECK OPTION : refuse d'écrire par la vue une ligne qu'elle ne
+--     montrerait pas (ex. : UPDATE ... SET deleted_at = now()). On supprime
+--     par DELETE ou par outils.supprimer, pas en modifiant deleted_at à la main.
+-- Créées par une boucle sur les 25 tables, pour n'en oublier aucune.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+    t record;
+BEGIN
+    FOR t IN SELECT schemaname, tablename FROM pg_tables
+              WHERE schemaname IN ('comptes', 'catalogue', 'stock', 'ventes', 'livraison', 'messagerie')
+              ORDER BY schemaname, tablename
+    LOOP
+        EXECUTE format(
+            'CREATE VIEW %I.%I WITH (security_invoker = true) AS
+                 SELECT * FROM %I.%I WHERE deleted_at IS NULL
+             WITH CHECK OPTION',
+            t.schemaname, 'v_' || t.tablename || '_actif', t.schemaname, t.tablename);
+        EXECUTE format(
+            'COMMENT ON VIEW %I.%I IS %L',
+            t.schemaname, 'v_' || t.tablename || '_actif',
+            'Lignes actives (non supprimées logiquement) de ' || t.schemaname || '.' || t.tablename
+            || ' ; un DELETE sur la vue est un soft delete');
+    END LOOP;
+END $$;
 
 
 -- ===========================================================================
@@ -1851,6 +2088,8 @@ GRANT SELECT ON ventes.commande, ventes.ligne_commande, ventes.reservation TO r_
 
 GRANT SELECT, INSERT, UPDATE ON messagerie.message TO r_b2b;                   -- envoyer, marquer comme lu
 
+GRANT SELECT ON comptes.v_portefeuille_commercial TO r_b2b;                    -- fournisseurs du commercial
+
 -- ---------------------------------------------------------------------------
 -- 11.5 r_livraison : GPA livraison (livreurs, responsables logistique)
 --   gérer son compte, consulter les livraisons, planifier les tournées,
@@ -1876,5 +2115,50 @@ GRANT USAGE ON SCHEMA comptes, catalogue, stock, ventes, livraison, messagerie T
 GRANT SELECT, INSERT, UPDATE, DELETE
     ON ALL TABLES IN SCHEMA comptes, catalogue, stock, ventes, livraison, messagerie
     TO r_admin;
+
+-- ---------------------------------------------------------------------------
+-- 11.7 Droits sur les vues (section 10)
+-- Attention : « ON ALL TABLES IN SCHEMA » vise aussi les vues. Les GRANT
+-- ci-dessus en ont donc déjà distribué ; on remet tout d'aplomb ici.
+-- ---------------------------------------------------------------------------
+
+-- Vues métier : lecture seule (elles agrègent plusieurs tables, on ne peut
+-- pas écrire au travers). Qui peut les lire :
+--   v_produit_complet           r_b2c, r_b2b, r_admin  (via ALL TABLES catalogue)
+--   v_tournee_semaine_prochaine r_livraison, r_admin   (via ALL TABLES livraison)
+--   v_portefeuille_commercial   r_b2b (11.4), r_admin
+REVOKE INSERT, UPDATE, DELETE
+    ON catalogue.v_produit_complet, livraison.v_tournee_semaine_prochaine, comptes.v_portefeuille_commercial
+    FROM r_b2c, r_b2b, r_livraison, r_admin;
+
+-- Vues v_<table>_actif : pour chaque groupe, exactement les droits qu'il a
+-- sur la table de base (has_table_privilege), ni plus ni moins. Comme elles
+-- sont en security_invoker, la table est de toute façon contrôlée aussi :
+-- l'alignement évite simplement des droits « affichés » qui ne marchent pas.
+DO $$
+DECLARE
+    v     record;
+    r     text;
+    droit text;
+BEGIN
+    FOR v IN SELECT n.nspname AS schema_vue, c.relname AS vue,
+                    substring(c.relname FROM '^v_(.*)_actif$') AS table_base
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relkind = 'v'
+                AND c.relname ~ '^v_.*_actif$'
+                AND n.nspname IN ('comptes', 'catalogue', 'stock', 'ventes', 'livraison', 'messagerie')
+    LOOP
+        FOREACH r IN ARRAY ARRAY['r_b2c', 'r_b2b', 'r_livraison', 'r_admin'] LOOP
+            FOREACH droit IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'] LOOP
+                IF has_table_privilege(r, format('%I.%I', v.schema_vue, v.table_base), droit) THEN
+                    EXECUTE format('GRANT %s ON %I.%I TO %I', droit, v.schema_vue, v.vue, r);
+                ELSE
+                    EXECUTE format('REVOKE %s ON %I.%I FROM %I', droit, v.schema_vue, v.vue, r);
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $$;
 
 COMMIT;

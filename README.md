@@ -103,15 +103,36 @@ En plus des index créés automatiquement par les clés primaires et les contrai
 
 Contrepartie : chaque écriture doit aussi mettre les index à jour. Le chargement de `02_data.sql` passe d'environ 34 s à 41 s.
 
+## Vues
+
+La section 10 de `01_create.sql` crée deux familles de vues.
+
+**3 vues métier**, en lecture seule. Elles s'exécutent avec les droits de leur propriétaire : un client peut lire `v_produit_complet` sans avoir accès aux tables `stock` qu'elle utilise.
+
+| Vue | Contenu | Lue par |
+|---|---|---|
+| `catalogue.v_produit_complet` | Un produit par ligne avec toutes ses caractéristiques : boutique, catégories, colonnes physiques (poids, dimensions, couleur, taille, stock disponible) ou immatérielles (durée, mode, personnel nécessaire, prochain créneau), note moyenne, et une colonne `caracteristiques` en texte (« Poids : 2,397 kg \| Couleur : Noir \| … ») | `r_b2c`, `r_b2b`, `r_admin` |
+| `livraison.v_tournee_semaine_prochaine` | Tournées du lundi au dimanche de la semaine prochaine, livreurs affectés, une ligne par livraison avec son nombre de commandes et le total de la tournée | `r_livraison`, `r_admin` |
+| `comptes.v_portefeuille_commercial` | Fournisseurs suivis par chaque commercial, avec la date d'affectation et le nombre de produits en vente | `r_b2b`, `r_admin` |
+
+**25 vues `v_<table>_actif`**, une par table : `SELECT * FROM table WHERE deleted_at IS NULL`. Elles servent aux applications, qui n'ont ainsi pas à penser au filtre du soft delete.
+
+- Elles sont créées avec `security_invoker = true` : on y a exactement les droits qu'on a sur la table. La section 11.7 recopie ces droits table par table.
+- Elles acceptent `INSERT`, `UPDATE` et `DELETE`. Un `DELETE` sur la vue passe par le trigger de la table et devient un soft delete.
+- `WITH CHECK OPTION` refuse une écriture qui ferait sortir la ligne de la vue, par exemple `UPDATE … SET deleted_at = now()`. Pour supprimer, on passe par `DELETE` ou `outils.supprimer`.
+
+`sql/tests/test_05_vues.sql` vérifie le contenu des vues, le soft delete et la restauration au travers d'une vue, et les droits de chaque rôle.
+
 ## Tests
 
-Chaque script de `sql/tests/` s'exécute dans une transaction annulée à la fin et affiche `OK` / `KO` pour chaque cas. Il vide d'abord les tables (`vider_base.sql`) pour travailler avec ses propres données. Le `ROLLBACK` final remet les données chargées exactement en place. Pour les lancer :
+Chaque script de `sql/tests/` s'exécute dans une transaction annulée à la fin et affiche `OK` / `KO` pour chaque cas. Les tests 01 à 03 vident d'abord les tables (`vider_base.sql`) pour travailler avec leurs propres données ; les tests 04 et 05 utilisent les données chargées. Le `ROLLBACK` final remet la base exactement en place. Pour les lancer :
 
 ```powershell
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_01_contraintes.sql
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_02_droits.sql
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_03_triggers_soft_delete.sql
 docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_04_index.sql
+docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/tests/test_05_vues.sql
 ```
 
 Repartir d'une base vide : `docker compose down -v`, puis `docker compose up -d`.
