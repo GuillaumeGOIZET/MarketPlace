@@ -22,7 +22,6 @@ Base de données d'une marketplace nationale (France) : produits physiques gér�
 docker compose exec db psql -U marketplace_admin -d marketplace -v ON_ERROR_STOP=1 -f /sql/01_create.sql
 docker compose exec db sh /sql/definir_mot_de_passe_api.sh
 docker compose exec db psql -U marketplace_admin -d marketplace -v ON_ERROR_STOP=1 -f /sql/02_data.sql
-docker compose exec db psql -U marketplace_admin -d marketplace -f /sql/03_requetes.sql
 ```
 
 La deuxième commande donne au rôle `api_gpa` (connexion de la GPA API) le mot de passe `API_GPA_PASSWORD` du `.env`. Il n'est jamais écrit dans un script commité.
@@ -122,6 +121,27 @@ La section 10 de `01_create.sql` crée deux familles de vues.
 - `WITH CHECK OPTION` refuse une écriture qui ferait sortir la ligne de la vue, par exemple `UPDATE … SET deleted_at = now()`. Pour supprimer, on passe par `DELETE` ou `outils.supprimer`.
 
 `sql/tests/test_05_vues.sql` vérifie le contenu des vues, le soft delete et la restauration au travers d'une vue, et les droits de chaque rôle.
+
+## Requêtes du sujet (`03_requetes.sql`)
+
+| N° | Requête | Comment |
+|---|---|---|
+| 1 | Fournisseurs d'un commercial | L'id est dans un `WITH parametre AS (SELECT 21 AS id_commercial)` en tête de requête. Le script vérifie que l'id est bien celui d'un commercial. |
+| 2 | Tournées de la semaine prochaine | Du lundi au dimanche suivants, dans l'ordre chronologique. Une ligne par livraison avec son nombre de commandes et le total de la tournée. 2 bis : une ligne par tournée. |
+| 3 | Rapport messagerie, 7 derniers jours | Synthèse (volumes, taux de lecture, délai moyen de lecture), détail jour par jour, tableau croisé « qui écrit à qui » par rôle, 10 utilisateurs les plus actifs. |
+| 4 | Tous les produits et leurs caractéristiques | 4.1 en colonnes, 4.2 en une chaîne lisible. Les deux lisent la vue `catalogue.v_produit_complet`. |
+| 5 | Soft delete et restauration | Suppression d'un produit par un `DELETE` ordinaire, cascade vers ses tables liées, restauration refusée d'une ligne enfant seule, puis restauration du produit. Une catégorie retirée la veille reste retirée. Le tout est annulé par `ROLLBACK` à la fin. |
+| Bonus | Rapports et pivots | CA mensuel physique / prestations avec total (`ROLLUP`), top 10 des boutiques (`rank()`), commandes par département et par statut, remplissage des créneaux par type et mode. |
+
+Les pivots sont écrits avec `count(*) FILTER (WHERE ...)` : un agrégat par colonne. Les dates sont relatives au jour d'exécution, donc les résultats ne sont jamais vides.
+
+Le script s'exécute en environ 8 secondes. Il fonctionne aussi tel quel dans DBeaver, car il n'utilise aucune commande propre à psql. Sa sortie fait environ 40 Mo, parce que la requête 4 liste les ~49 000 produits deux fois. Pour l'enregistrer dans un fichier :
+
+```powershell
+docker compose exec -T db sh -c "psql -U marketplace_admin -d marketplace -a -f /sql/03_requetes.sql 2>&1" | Out-File -Encoding utf8 exports/resultats_requetes.txt
+```
+
+`-a` affiche chaque requête et ses commentaires avant son résultat. Le dossier `exports/` n'est pas versionné.
 
 ## Tests
 
