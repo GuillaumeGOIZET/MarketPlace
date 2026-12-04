@@ -6,3 +6,6 @@
 
 # Fichiers Looping : binaires, ne jamais les modifier
 *.loo  binary
+
+# Scripts PowerShell (Windows) : fins de ligne CRLF
+*.ps1  text eol=crlf

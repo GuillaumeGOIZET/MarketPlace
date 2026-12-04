@@ -7,10 +7,16 @@ Base de données d'une marketplace nationale (France) : produits physiques gér�
 | Fichier | Rôle |
 |---|---|
 | `MCD_MarketPlace_v2.loo` | MCD final (Looping, notation Merise) |
+| `docs/MCD_MarketPlace.png` | Image du MCD, exportée depuis Looping |
 | `sql/01_create.sql` | Création complète : schémas, tables, droits, triggers, procédures, index, vues |
-| `sql/02_data.sql` | Alimentation massive (`INSERT INTO`) |
+| `sql/02_data.sql` | Alimentation massive (`INSERT INTO ... SELECT`) |
 | `sql/03_requetes.sql` | Requêtes demandées par le sujet |
+| `sql/04_donnees_insert.sql` | Export des données en `INSERT INTO` (dans le zip de rendu seulement, ~140 Mo) |
+| `sql/tests/` | Tests des contraintes, droits, triggers, index et vues |
+| `scripts/` | Préparation du zip de rendu et rejeu complet sur un serveur neuf |
 | `docker-compose.yml` | Serveur PostgreSQL 16 de développement |
+
+![MCD](docs/MCD_MarketPlace.png)
 
 ## Lancer la base
 
@@ -35,7 +41,7 @@ Environ 40 secondes de chargement. Le script est rejouable : il vide les tables 
 | Comptes | 60 000 utilisateurs (admins, commerciaux, logisticiens, livreurs, fournisseurs, clients), 70 000 rôles, 10 000 vendeurs, ~78 000 adresses, 13 000 demandes d'affectation |
 | Catalogue | 50 000 produits (35 000 physiques, 15 000 prestations), ~66 000 liens produit–catégorie, ~30 000 avis |
 | Stock | ~10 500 entrepôts, ~43 000 lignes de stock, ~22 000 créneaux |
-| Ventes | ~59 000 commandes, ~85 000 lignes, ~61 000 paiements, ~19 000 réservations |
+| Ventes | ~57 000 commandes, ~83 000 lignes, ~60 000 paiements, ~17 000 réservations |
 | Livraison | 12 900 tournées, ~18 000 affectations de livreurs, ~33 000 livraisons, ~35 000 liens livraison–commande |
 | Messagerie | 80 000 messages |
 
@@ -45,6 +51,8 @@ Comment c'est fait :
 
 - `INSERT INTO ... SELECT ... FROM generate_series(...)` avec des tirages `random()` dans des listes réalistes : vraies villes et codes postaux, rayons, articles…
 - Les dates sont calculées à partir de `now()`. Il y a donc toujours des tournées la semaine prochaine et des messages des 7 derniers jours, quel que soit le jour du chargement.
+- 15 % des commandes de produits physiques tombent dans les 8 derniers jours, comme un pic de Black Friday ou de Noël. C'est voulu : ce sont elles qui remplissent les tournées de la semaine prochaine (requête 2). Les rapports mensuels montrent donc un mois en cours environ deux fois plus fort que les autres.
+- Une réservation de créneau est passée 1 à 20 jours avant la séance. Pour un créneau lointain, celles qui tomberaient dans le futur ne sont pas créées : le créneau n'a reçu qu'une partie de ses réservations.
 - Les triggers métier sont désactivés pendant le chargement (`DISABLE TRIGGER USER`). Les clés étrangères, `CHECK` et `UNIQUE` restent actifs. Ce que les triggers auraient fait ligne par ligne est calculé en une requête : montants, stock réservé, créneaux complets. Les triggers sont réactivés en fin de script.
 - En fin de script, des requêtes de contrôle affichent le nombre de lignes par table et vérifient les règles métier (stock réservé, capacité des créneaux, montants…). Elles doivent toutes renvoyer 0 anomalie.
 
@@ -142,6 +150,46 @@ docker compose exec -T db sh -c "psql -U marketplace_admin -d marketplace -a -f 
 ```
 
 `-a` affiche chaque requête et ses commentaires avant son résultat. Le dossier `exports/` n'est pas versionné.
+
+## Rendu
+
+Deux scripts PowerShell, à lancer depuis le dossier du projet (Docker Desktop démarré).
+
+**1. Préparer le zip** : la base de développement doit être remplie (`01_create.sql` puis `02_data.sql`).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/preparer_rendu.ps1
+```
+
+Le script fait trois choses, en une vingtaine de secondes :
+
+- il exporte les données avec `pg_dump` dans `exports/04_donnees_insert.sql` :
+  - en `INSERT INTO`, par paquets de 1 000 lignes, avec le nom des colonnes ;
+  - avec les triggers désactivés pendant l'import, puisque les données sont déjà cohérentes ;
+  - avec le nombre de lignes de chaque table noté en en-tête ;
+- il rassemble les fichiers du rendu dans `exports/rendu/` : MCD, image du MCD, scripts SQL, export, tests, README ;
+- il produit `exports/TP_BDD_Marketplace.zip`, d'environ 25 Mo.
+
+Le dossier `exports/` n'est pas versionné.
+
+**2. Vérifier sur un serveur neuf**, sans toucher à la base de développement :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/verifier_base_vierge.ps1
+```
+
+Le script démarre un conteneur PostgreSQL jetable. Il n'expose aucun port et ses mots de passe sont tirés au hasard. Il y rejoue tout dans l'ordre, en environ 2 minutes :
+
+1. `01_create.sql` ;
+2. le mot de passe de `api_gpa`, puis une connexion réseau avec ce rôle ;
+3. `02_data.sql`, avec ses 11 contrôles de cohérence et le volume de chaque table (entre 10 000 et 100 000 lignes) ;
+4. les 5 scripts de test ;
+5. `03_requetes.sql` ;
+6. dans une deuxième base neuve, l'import de l'export `INSERT INTO`, suivi de la comparaison du nombre de lignes de chaque table.
+
+Il affiche `OK` ou `KO` pour chaque point, puis supprime le conteneur.
+
+L'export fige les dates du jour où il a été fait. Rejoué plus tard, « la semaine prochaine » de la requête 2 peut être vide. Pour une démonstration à jour, recharger plutôt `02_data.sql`.
 
 ## Tests
 

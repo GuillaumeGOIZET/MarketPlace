@@ -968,18 +968,17 @@ UPDATE t_cmd t
  WHERE l.date_prevue = t.date_prevue AND l.cle = t.cle AND t.statut = 'a_livrer';
 
 -- ---------------------------------------------------------------------------
--- 6.3 Tirage des réservations de créneaux (≈ 19 000) : chaque réservation
---     correspond à une commande « prestation » d'une seule ligne
---     (id de commande 40 000 + rang), passée par un client ancien, 1 à 20
---     jours avant le créneau et jamais dans le futur.
+-- 6.3 Tirage des réservations de créneaux : chaque réservation correspond
+--     à une commande « prestation » d'une seule ligne (id de commande
+--     40 000 + rang), passée par un client ancien 1 à 20 jours avant le
+--     créneau, et jamais dans le futur.
 -- ---------------------------------------------------------------------------
 CREATE TEMP TABLE t_resa ON COMMIT DROP AS
 WITH tirage AS (
     SELECT c.id_creneau, c.id_produit, c.date_debut, c.date_fin, c.statut AS statut_creneau, g.n,
            pg_temp.entre(12721, 50000) AS id_utilisateur,
            random() AS r_annule, random() AS r_absent,
-           least(c.date_debut - interval '1 day' * (1 + random() * 19),
-                 now() - interval '2 days' * random()) AS date_commande
+           c.date_debut - interval '1 day' * (1 + random() * 19) AS date_commande
     FROM t_creneau c
     CROSS JOIN LATERAL generate_series(1, c.nb_resa) AS g(n)
 )
@@ -989,7 +988,11 @@ SELECT row_number() OVER (ORDER BY t.id_creneau, t.n)::int AS rang,
             WHEN t.date_fin < now() THEN CASE WHEN t.r_absent < 0.08 THEN 'absent' ELSE 'honoree' END
             ELSE 'confirmee'
        END AS statut_reservation
-FROM tirage t;
+FROM tirage t
+-- Une réservation dont la date tombe dans le futur n'a pas encore eu lieu :
+-- un créneau lointain n'a reçu qu'une partie de ses réservations. (Les
+-- ramener à aujourd'hui créerait un faux pic de ventes ce mois-ci.)
+WHERE t.date_commande <= now();
 
 -- ---------------------------------------------------------------------------
 -- 6.4 Commandes (≈ 59 000) : produits physiques, puis prestations.
